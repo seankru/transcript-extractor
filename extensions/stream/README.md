@@ -104,10 +104,12 @@ The extractor uses a tiered extraction path (first that succeeds wins):
    download (whose filename is site-controlled).
 2. **Native click** on Stream's `#downloadTranscript` menu → "Download as
    .vtt" (Stream recordings only; skipped for Teams recaps).
-3. **DOM scrape** with a virtualised-scroll loop using
+3. **DOM scrape** with one forward virtualised-list pass using
    `[class*="listItemWithSpeaker-"]`, `[class*="baseTimestamp-"]`, and
    `[class*="itemDisplayName-"]` selectors + aria-posinset/aria-setsize
-   for canonical dedupe.
+   for canonical dedupe. A single reverse recovery pass runs only when
+   `aria-setsize` proves rows were missed, and the viewer's original transcript
+   position is restored afterwards.
 
 **Keep the popup open and stay on the tab** while it runs (≈10–30 s
 for a 50-minute recording).
