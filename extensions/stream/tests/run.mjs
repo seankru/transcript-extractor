@@ -8,12 +8,29 @@ const injected = source.slice(source.indexOf('async function extractAndDownload(
   source.indexOf('\nfunction clickViewRecap('));
 
 async function extract({ speaker = false, format = 'md', timestamps = true, rowsPresent = true,
-  resource = false, metadata = null, selection, blocked = false } = {}) {
+  resource = false, metadata = null, selection, blocked = false, setSize = 2,
+  initialScrollTop = 125 } = {}) {
   let payload;
   const downloads = [];
   const requests = [];
+  const scrollAssignments = [];
+  const scrollMoves = [];
   const metadataUrl = 'https://tenant.sharepoint.com/_api/v2.1/drives/drive/items/video?select=media%2Ftranscripts';
-  const scroller = { scrollTop: 0, scrollHeight: 600, clientHeight: 300, scrollBy() {} };
+  let scrollTop = initialScrollTop;
+  const scroller = {
+    scrollHeight: 600,
+    clientHeight: 300,
+    get scrollTop() { return scrollTop; },
+    set scrollTop(value) {
+      scrollAssignments.push(value);
+      scrollTop = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight));
+    },
+    scrollBy(_x, delta) {
+      scrollMoves.push(delta);
+      this.scrollTop = scrollTop + delta;
+      scrollAssignments.pop();
+    }
+  };
   const rows = ['First sentence.', 'Final sentence.'].map((text, index) => ({
     id: `listItem-${index}`,
     parentElement: scroller,
@@ -38,8 +55,8 @@ async function extract({ speaker = false, format = 'md', timestamps = true, rows
       scrollingElement: scroller,
       body: { appendChild() {} },
       getElementById: () => null,
-      querySelector: selector => selector.includes('aria-setsize') && rowsPresent
-        ? { getAttribute: () => '2' } : null,
+      querySelector: selector => selector.includes('aria-setsize') && rowsPresent && setSize
+        ? { getAttribute: () => String(setSize) } : null,
       querySelectorAll: selector => {
         if (selector.includes('listItemWithSpeaker-')) {
           return rowsPresent && (speaker || selector.includes('listItemNoSpeaker-')) ? rows : [];
@@ -69,7 +86,15 @@ async function extract({ speaker = false, format = 'md', timestamps = true, rows
   });
   vm.runInContext(injected, context);
   const result = await context.extractAndDownload(null, format, null, selection);
-  return { result, downloads, requests, payload: payload ? await payload.text() : null };
+  return {
+    result,
+    downloads,
+    requests,
+    payload: payload ? await payload.text() : null,
+    scrollAssignments,
+    scrollMoves,
+    finalScrollTop: scrollTop
+  };
 }
 
 const metadata = [
@@ -162,4 +187,38 @@ test('unreadable timestamps produce an error, not an empty success-shaped downlo
   assert.match(result.error, /no readable timestamps/);
   assert.equal(result.rowCount, 2);
   assert.equal(downloads.length, 0);
+});
+
+test('complete DOM coverage avoids redundant passes and restores the viewer position', async () => {
+  const { result, scrollAssignments, scrollMoves, finalScrollTop } =
+    await extract({ initialScrollTop: 175 });
+  assert.equal(result.cueCount, 2);
+  assert.deepEqual(scrollAssignments, [0, 175]);
+  assert.deepEqual(scrollMoves, []);
+  assert.equal(finalScrollTop, 175);
+});
+
+test('incomplete DOM coverage makes one reverse recovery pass and restores the viewer position', async () => {
+  const { result, scrollAssignments, scrollMoves, finalScrollTop } =
+    await extract({ initialScrollTop: 125, setSize: 3 });
+  assert.match(result.error, /only 2 could be read/);
+  assert.equal(result.expectedRowCount, 3);
+  assert.deepEqual(scrollAssignments, [0, 125]);
+  assert.ok(scrollMoves.some(delta => delta > 0));
+  assert.ok(scrollMoves.some(delta => delta < 0));
+  const directions = scrollMoves.filter(delta => delta !== 0).map(delta => Math.sign(delta));
+  const changes = directions.slice(1)
+    .filter((direction, index) => direction !== directions[index]).length;
+  assert.equal(changes, 1);
+  assert.equal(finalScrollTop, 125);
+});
+
+test('unknown ARIA set size scans forward to the edge without claiming complete coverage', async () => {
+  const { result, scrollAssignments, scrollMoves, finalScrollTop } =
+    await extract({ initialScrollTop: 90, setSize: -1 });
+  assert.equal(result.cueCount, 2);
+  assert.ok(scrollMoves.some(delta => delta > 0));
+  assert.ok(scrollMoves.every(delta => delta > 0));
+  assert.deepEqual(scrollAssignments, [0, 90]);
+  assert.equal(finalScrollTop, 90);
 });

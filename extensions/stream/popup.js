@@ -822,170 +822,179 @@ async function extractAndDownload(suggestedName, format, contextName, selection)
   if (fetched) return finishFetched(fetched);
 
   // -----------------------------------------------------------------------
-  // Fallback: DOM scrape with aggressive scroll-and-rescan. Stream
+  // Fallback: DOM scrape with a bounded virtualized-list walk. Stream
   // virtualizes the transcript pane, so rows render only when scrolled into
-  // view; we have to walk the whole list and collect cues by canonical
-  // aria-posinset position. Stagnation budget is generous because
-  // virtualization can be slow on long recordings.
+  // view; walk forward once and collect cues by canonical aria-posinset
+  // position. Only make one reverse recovery pass when aria-setsize proves the
+  // forward pass missed cues, and always restore the viewer's scroll position.
   // -----------------------------------------------------------------------
   const anchorRows = findRows();
   const scroller = findScroller(anchorRows[0]?.parentElement) || document.scrollingElement;
-  scroller.scrollTop = 0;
-  await new Promise(r => setTimeout(r, 800));
+  const originalScrollTop = scroller.scrollTop;
+  try {
+    scroller.scrollTop = 0;
+    await new Promise(r => setTimeout(r, 800));
 
-  // Total cue count (aria-setsize on any entryText element).
-  const setSize = (() => {
-    const sample = document.querySelector('[class*="entryText-"][aria-setsize]');
-    return sample ? Number(sample.getAttribute('aria-setsize')) : null;
-  })();
+    // Total cue count (aria-setsize on any entryText element).
+    const setSize = (() => {
+      const sample = document.querySelector('[class*="entryText-"][aria-setsize]');
+      const count = sample ? Number(sample.getAttribute('aria-setsize')) : NaN;
+      // ARIA permits -1 when the total is unknown. Only a positive integer is
+      // authoritative enough to stop early or reject incomplete coverage.
+      return Number.isInteger(count) && count > 0 ? count : null;
+    })();
 
-  // Dedupe by aria-posinset (stable 1..N cue position).
-  const seen = new Map();
-  function scanOnce() {
-    for (const row of findRows()) {
-      const c = extractRow(row);
-      if (!c || !c.text || c.pos == null) continue;
-      const ex = seen.get(c.pos);
-      if (!ex || c.text.length > ex.text.length) seen.set(c.pos, c);
-    }
-  }
-
-  const STAGNANT_LIMIT = 25;
-  const MAX_ITER = 4000;
-  const STEP_WAIT_MS = 400;
-
-  let stagnant = 0;
-  let atBottom = 0;
-  for (let i = 0; i < MAX_ITER; i++) {
-    const before = seen.size;
-    scanOnce();
-    stagnant = (seen.size === before) ? stagnant + 1 : 0;
-    if (setSize && seen.size >= setSize) break;
-    if (stagnant >= STAGNANT_LIMIT) break;
-
-    const beforeScroll = scroller.scrollTop;
-    scroller.scrollBy(0, Math.max(80, scroller.clientHeight * 0.5));
-    await new Promise(r => setTimeout(r, STEP_WAIT_MS));
-    if (scroller.scrollTop === beforeScroll) {
-      atBottom++;
-      // Give virtualization a few more chances at the bottom; then loop
-      // back to the top and ride down once more to catch any rows we
-      // raced past.
-      if (atBottom > 6) {
-        scroller.scrollTop = 0;
-        await new Promise(r => setTimeout(r, 800));
-        atBottom = 0;
+    // Dedupe by aria-posinset (stable 1..N cue position).
+    const seen = new Map();
+    function scanOnce() {
+      for (const row of findRows()) {
+        const c = extractRow(row);
+        if (!c || !c.text || c.pos == null) continue;
+        const ex = seen.get(c.pos);
+        if (!ex || c.text.length > ex.text.length) seen.set(c.pos, c);
       }
+    }
+
+    const MAX_ITER = 4000;
+    const STEP_WAIT_MS = 400;
+    const EDGE_SETTLE_LIMIT = 6;
+    const step = Math.max(80, scroller.clientHeight * 0.5);
+    const complete = () => !!setSize && seen.size >= setSize;
+
+    async function scanDirection(delta) {
+      let edgeSettles = 0;
+      for (let i = 0; i < MAX_ITER; i++) {
+        scanOnce();
+        if (complete()) break;
+
+        const beforeScroll = scroller.scrollTop;
+        scroller.scrollBy(0, delta);
+        await new Promise(r => setTimeout(r, STEP_WAIT_MS));
+        if (scroller.scrollTop === beforeScroll) {
+          edgeSettles++;
+          scanOnce();
+          if (complete() || edgeSettles > EDGE_SETTLE_LIMIT) break;
+        } else {
+          edgeSettles = 0;
+        }
+      }
+    }
+
+    await scanDirection(step);
+
+    // A second full traversal was previously unconditional. Keep one bounded
+    // reverse recovery only when Stream gives us an authoritative cue count and
+    // the forward pass demonstrably missed rows.
+    if (setSize && seen.size < setSize) {
+      await scanDirection(-step);
+    }
+
+    if (setSize && seen.size < setSize) {
+      return {
+        error: `Stream reported ${setSize} transcript cues, but only ${seen.size} could be read. ` +
+          'No partial transcript was saved.',
+        rowCount: seen.size,
+        expectedRowCount: setSize
+      };
+    }
+
+    if (seen.size === 0) {
+      // Return diagnostic info so the user can paste it back for selector debugging.
+      const sample = findRows()[0];
+      const sampleClasses = sample
+        ? Array.from(sample.querySelectorAll('*'))
+            .map(el => (typeof el.className === 'string' ? el.className : ''))
+            .filter(Boolean)
+            .slice(0, 30)
+            .join(' | ')
+            .slice(0, 600)
+        : '';
+      const sampleTextContent = sample ? (sample.textContent || '').slice(0, 400) : '';
+      return {
+        error: 'Found rows but extracted 0 cues. Selectors may have changed (Stream UI update?).',
+        rowCount: findRows().length,
+        sampleClasses,
+        sampleTextContent
+      };
+    }
+
+    // Sort by canonical position. Inherit speaker from the most-recent
+    // preceding cue when this one is a continuation row (no speaker block).
+    // Also forward-fill any missing timestamps from the preceding cue (rare,
+    // but baseEntry aria-label is the usual fallback so this is belt-and-
+    // braces). Drop any cues that still lack a parseable timestamp at the
+    // end (would corrupt VTT output).
+    const cues = Array.from(seen.values()).sort((a, b) => a.pos - b.pos);
+    let lastSpeaker = '';
+    let lastTime = null;
+    for (const c of cues) {
+      if (c.speaker) lastSpeaker = c.speaker;
+      else c.speaker = lastSpeaker;
+      if (c.time && parseTime(c.time) !== null) lastTime = c.time;
+      else if (lastTime) c.time = lastTime;
+    }
+    const cuesForVtt = cues.filter(c => c.time && parseTime(c.time) !== null);
+    if (!cuesForVtt.length) {
+      return { error: 'Transcript rows were found, but no readable timestamps could be extracted.',
+        rowCount: seen.size };
+    }
+
+    let vtt = 'WEBVTT\n\n';
+    for (let i = 0; i < cuesForVtt.length; i++) {
+      const start = parseTime(cuesForVtt[i].time);
+      const next = i + 1 < cuesForVtt.length ? parseTime(cuesForVtt[i + 1].time) : null;
+      const end = next !== null ? Math.max(start + 0.5, next - 0.01) : start + 5;
+      const txt = (cuesForVtt[i].text || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      const speakerOpen = cuesForVtt[i].speaker ? `<v ${cuesForVtt[i].speaker}>` : '';
+      const speakerClose = cuesForVtt[i].speaker ? `</v>` : '';
+      // Stream's real VTT uses GUID/<idx> cue IDs we can't reproduce from the
+      // DOM — emit a numeric ID so the line is present (structural diff lines
+      // up) without claiming to match Stream's identifiers.
+      vtt += `scrape-${i + 1}\n${vttTime(start)} --> ${vttTime(end)}\n${speakerOpen}${txt}${speakerClose}\n\n`;
+    }
+
+    let payload, ext;
+    if (format === 'md') {
+      payload = vttToMarkdown(vtt);
+      ext = '.md';
     } else {
-      atBottom = 0;
+      payload = vtt;
+      ext = '.vtt';
+    }
+    const filename = saveFile(payload, suggestedName, ext, undefined, contextName);
+
+    // Explain why the DOM scrape was used instead of Stream's authoritative
+    // download, so the popup can prompt a re-label (DLP) or note the
+    // transcript-only case.
+    let downloadBlockReason;
+    if (!downloadTriggerPresent) {
+      downloadBlockReason = 'transcript-only';
+    } else if (downloadTriggerDisabled) {
+      downloadBlockReason = 'dlp';
+    } else if (sensitivityLabel && nativeResult && nativeResult.triggered === false) {
+      downloadBlockReason = 'dlp';
+    } else {
+      downloadBlockReason = 'download-failed';
+    }
+
+    return {
+      mode: 'scraped',
+      format,
+      cueCount: cuesForVtt.length,
+      byteCount: payload.length,
+      coverage: cuesForVtt.length > 0 ? vttTime(parseTime(cuesForVtt[cuesForVtt.length - 1].time)) : '00:00:00.000',
+      filename,
+      downloadBlockReason,
+      sensitivityLabel
+    };
+  } finally {
+    if (scroller) {
+      scroller.scrollTop = Math.max(0, Math.min(originalScrollTop, scroller.scrollHeight - scroller.clientHeight));
     }
   }
-
-  // Final settle pass: jam to the bottom, wait, re-scan; then jam to the
-  // top, wait, re-scan, so any rows the virtualizer reclaimed at the head
-  // get a chance to be re-rendered and picked up.
-  scroller.scrollTop = scroller.scrollHeight;
-  await new Promise(r => setTimeout(r, 1500));
-  scanOnce();
-  scroller.scrollTop = 0;
-  await new Promise(r => setTimeout(r, 1500));
-  scanOnce();
-  scroller.scrollTop = scroller.scrollHeight;
-  await new Promise(r => setTimeout(r, 1500));
-  scanOnce();
-
-  if (seen.size === 0) {
-    // Return diagnostic info so the user can paste it back for selector debugging.
-    const sample = findRows()[0];
-    const sampleClasses = sample
-      ? Array.from(sample.querySelectorAll('*'))
-          .map(el => (typeof el.className === 'string' ? el.className : ''))
-          .filter(Boolean)
-          .slice(0, 30)
-          .join(' | ')
-          .slice(0, 600)
-      : '';
-    const sampleTextContent = sample ? (sample.textContent || '').slice(0, 400) : '';
-    return {
-      error: 'Found rows but extracted 0 cues. Selectors may have changed (Stream UI update?).',
-      rowCount: findRows().length,
-      sampleClasses,
-      sampleTextContent
-    };
-  }
-
-  // Sort by canonical position. Inherit speaker from the most-recent
-  // preceding cue when this one is a continuation row (no speaker block).
-  // Also forward-fill any missing timestamps from the preceding cue (rare,
-  // but baseEntry aria-label is the usual fallback so this is belt-and-
-  // braces). Drop any cues that still lack a parseable timestamp at the
-  // end (would corrupt VTT output).
-  const cues = Array.from(seen.values()).sort((a, b) => a.pos - b.pos);
-  let lastSpeaker = '';
-  let lastTime = null;
-  for (const c of cues) {
-    if (c.speaker) lastSpeaker = c.speaker;
-    else c.speaker = lastSpeaker;
-    if (c.time && parseTime(c.time) !== null) lastTime = c.time;
-    else if (lastTime) c.time = lastTime;
-  }
-  const cuesForVtt = cues.filter(c => c.time && parseTime(c.time) !== null);
-  if (!cuesForVtt.length) {
-    return { error: 'Transcript rows were found, but no readable timestamps could be extracted.',
-      rowCount: seen.size };
-  }
-
-  let vtt = 'WEBVTT\n\n';
-  for (let i = 0; i < cuesForVtt.length; i++) {
-    const start = parseTime(cuesForVtt[i].time);
-    const next = i + 1 < cuesForVtt.length ? parseTime(cuesForVtt[i + 1].time) : null;
-    const end = next !== null ? Math.max(start + 0.5, next - 0.01) : start + 5;
-    const txt = (cuesForVtt[i].text || '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
-    const speakerOpen = cuesForVtt[i].speaker ? `<v ${cuesForVtt[i].speaker}>` : '';
-    const speakerClose = cuesForVtt[i].speaker ? `</v>` : '';
-    // Stream's real VTT uses GUID/<idx> cue IDs we can't reproduce from the
-    // DOM — emit a numeric ID so the line is present (structural diff lines
-    // up) without claiming to match Stream's identifiers.
-    vtt += `scrape-${i + 1}\n${vttTime(start)} --> ${vttTime(end)}\n${speakerOpen}${txt}${speakerClose}\n\n`;
-  }
-
-  let payload, ext;
-  if (format === 'md') {
-    payload = vttToMarkdown(vtt);
-    ext = '.md';
-  } else {
-    payload = vtt;
-    ext = '.vtt';
-  }
-  const filename = saveFile(payload, suggestedName, ext, undefined, contextName);
-
-  // Explain why the DOM scrape was used instead of Stream's authoritative
-  // download, so the popup can prompt a re-label (DLP) or note the
-  // transcript-only case.
-  let downloadBlockReason;
-  if (!downloadTriggerPresent) {
-    downloadBlockReason = 'transcript-only';
-  } else if (downloadTriggerDisabled) {
-    downloadBlockReason = 'dlp';
-  } else if (sensitivityLabel && nativeResult && nativeResult.triggered === false) {
-    downloadBlockReason = 'dlp';
-  } else {
-    downloadBlockReason = 'download-failed';
-  }
-
-  return {
-    mode: 'scraped',
-    format,
-    cueCount: cuesForVtt.length,
-    byteCount: payload.length,
-    coverage: cuesForVtt.length > 0 ? vttTime(parseTime(cuesForVtt[cuesForVtt.length - 1].time)) : '00:00:00.000',
-    filename,
-    downloadBlockReason,
-    sensitivityLabel
-  };
 }
 
 // ---------------------------------------------------------------------------

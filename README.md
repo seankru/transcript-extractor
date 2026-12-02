@@ -14,7 +14,7 @@ icons, listing checklist) more than they share code.
 
 | Extension | Folder | Hosts | Status |
 | --- | --- | --- | --- |
-| Stream Transcript Extractor | [extensions/stream](extensions/stream) | SharePoint / Microsoft Stream / Teams recap | Edge Add-ons draft (v0.2.1) |
+| Stream Transcript Extractor | [extensions/stream](extensions/stream) | SharePoint / Microsoft Stream / Teams recap | Edge Add-ons draft (v0.2.2) |
 | Substack Transcript Extractor | [extensions/substack](extensions/substack) | `*.substack.com` video posts | Unpacked install only (v0.1.5) |
 | YouTube Caption Extractor | [extensions/youtube](extensions/youtube) | `*.youtube.com` videos | Unpacked install only (v0.1.2) |
 
@@ -65,7 +65,7 @@ LICENSE                # MIT
 ## Build a release zip
 
 ```pwsh
-./scripts/build.ps1 -Name stream     # → dist/stream-transcript-extractor-v0.2.1.zip
+./scripts/build.ps1 -Name stream     # → dist/stream-transcript-extractor-v0.2.2.zip
 ./scripts/build.ps1 -Name substack   # → dist/substack-transcript-extractor-v0.1.5.zip
 ./scripts/build.ps1 -Name youtube    # → dist/youtube-transcript-extractor-v0.1.2.zip
 ```
